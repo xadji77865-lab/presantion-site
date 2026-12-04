@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Вход</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;display:grid;place-items:center;background:#0b0b0c;color:#eee;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:24px}
+form{width:min(340px,100%);display:grid;gap:12px}
+h1{font-size:20px;font-weight:600}
+input,button{font:inherit;padding:12px 14px;border-radius:10px;border:1px solid #2a2a2f;background:#141416;color:#eee}
+input:focus{outline:2px solid #6a6a72;outline-offset:1px}
+button{background:#eee;color:#111;border:0;font-weight:600;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+#msg{min-height:1.5em;color:#ff7b72;font-size:14px}
+</style>
+</head>
+<body>
+<form id="f" hidden>
+  <h1>Закрытая презентация</h1>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="Пароль" aria-label="Пароль" required>
+  <button id="go">Открыть</button>
+  <p id="msg" role="status"></p>
+</form>
+<noscript>Нужен JavaScript.</noscript>
+<script>
+(async () => {
+  const C = {"base":"/presantion-site/","salt":"present:/presantion-site/","iter":600000};
+  const $ = s => document.querySelector(s), msg = t => { $('#msg').textContent = t; };
+  const f = $('#f');
+  if (!('serviceWorker' in navigator) || !window.crypto || !crypto.subtle) { f.hidden = false; msg('Этот браузер не поддерживается.'); $('#go').disabled = true; return; }
+  const reg = navigator.serviceWorker.register(C.base + 'sw.js', { scope: C.base });
+  reg.catch(() => {});
+  /* the worker is ready, or give up after 3 s (never hang on a blank page) */
+  const ready = () => Promise.race([reg.then(() => navigator.serviceWorker.ready), new Promise(r => setTimeout(r, 3000))]);
+
+  const idb = (mode, fn) => new Promise((res, rej) => {
+    const o = indexedDB.open('present', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('k');
+    o.onerror = () => rej(o.error);
+    o.onsuccess = () => { const tx = o.result.transaction('k', mode), r = fn(tx.objectStore('k')); tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error); };
+  });
+  const enc = new TextEncoder();
+  const aes = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+  const hex = async raw => [...new Uint8Array(await crypto.subtle.digest('SHA-256', raw))].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
+  const fetchMap = async file => { const r = await fetch(C.base + 'v/' + file, { cache: 'no-cache' }); return r.ok ? r.arrayBuffer() : null; };
+  const check = async (raw, buf) => crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, await aes(raw), buf.slice(12));   // throws on a wrong key
+  const bad = () => { const e = new Error('bad key'); e.name = 'OperationError'; return e; };
+
+  /* password → site key (opens everything). Keys are stored as raw bytes: Safari cannot hand a stored CryptoKey to the worker. */
+  async function withPassword(pw) {
+    const base = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+    const raw = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(C.salt), iterations: C.iter }, base, 256));
+    await check(raw, await fetchMap('m.bin'));
+    await idb('readwrite', s => s.put(raw.buffer, 'key'));
+  }
+  /* link key → one presentation (v/<sha>.bin); an older link may carry the site key itself (v/m.bin) */
+  async function withLink(token) {
+    const raw = Uint8Array.from(atob(token.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    if (raw.length !== 32) throw bad();
+    const own = await fetchMap((await hex(raw)) + '.bin');
+    if (own) {
+      await check(raw, own);
+      const links = await idb('readonly', s => s.get('links')).catch(() => null) || [];
+      if (!(await Promise.all(links.map(hex))).includes(await hex(raw))) links.push(raw.buffer);
+      await idb('readwrite', s => s.put(links, 'links'));
+    } else {
+      const all = await fetchMap('m.bin'); if (!all) throw bad();
+      await check(raw, all);
+      await idb('readwrite', s => s.put(raw.buffer, 'key'));
+    }
+  }
+  async function attempt(how) {
+    $('#go').disabled = true; msg('');
+    try {
+      await how();
+      const r = await ready(); r && r.active && r.active.postMessage('reset');
+      sessionStorage.setItem('present-open', JSON.stringify({ path: location.pathname, at: Date.now(), tries: 0 }));
+      history.replaceState(null, '', location.pathname + location.search.replace(/[?&]lock\b/, '') + location.hash);
+      location.reload();
+    } catch (e) {
+      f.hidden = false; $('#go').disabled = false;
+      msg(e && /OperationError|DataError|InvalidCharacterError/.test(e.name) ? (viaLink ? 'Ссылка устарела или неполная. Введите пароль.' : 'Неверный пароль.') : 'Не удалось открыть: ' + (e && e.message || e));
+      $('#pw').select();
+    }
+  }
+  f.onsubmit = e => { e.preventDefault(); viaLink = false; attempt(() => withPassword($('#pw').value)); };
+
+  /* share link: …/cfc/#k=<key> (or the password: …/cfc/#key=…); the part after # is never sent to the server */
+  let viaLink = false;
+  const k = location.hash.match(/[#&]k=([A-Za-z0-9_-]+)/), m = location.hash.match(/[#&]key=([^&]+)/);
+  if (k || m) { viaLink = true; history.replaceState(null, '', location.pathname + location.search); attempt(k ? () => withLink(k[1]) : () => withPassword(decodeURIComponent(m[1]))); return; }
+
+  /* just unlocked, yet the worker did not serve this page: reload once (it may not have been in control yet), then say so */
+  const o = JSON.parse(sessionStorage.getItem('present-open') || 'null');
+  if (o && o.path === location.pathname && Date.now() - o.at < 20000) {
+    if (!o.tries) { o.tries = 1; sessionStorage.setItem('present-open', JSON.stringify(o)); await ready(); location.reload(); return; }
+    sessionStorage.removeItem('present-open');
+    f.hidden = false; $('#pw').focus();
+    msg('Доступ есть, но браузер не открыл страницу. Обновите её; если не поможет, напишите нам. (sw: ' + (navigator.serviceWorker.controller ? 'on' : 'off') + ')');
+    return;
+  }
+  f.hidden = false; $('#pw').focus();
+})();
+</script>
+</body>
+</html>
